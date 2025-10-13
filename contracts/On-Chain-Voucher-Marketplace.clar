@@ -7,6 +7,14 @@
 (define-constant ERR_ATTENDANCE_NOT_VERIFIED (err u105))
 (define-constant ERR_INVALID_SCHOOL (err u106))
 
+(define-constant ERR_POOL_NOT_FOUND (err u107))
+(define-constant ERR_POOL_ALREADY_ACTIVATED (err u108))
+(define-constant ERR_POOL_NOT_FILLED (err u109))
+(define-constant ERR_POOL_DEADLINE_PASSED (err u110))
+(define-constant ERR_NO_CONTRIBUTION_FOUND (err u111))
+
+(define-data-var next-pool-id uint u1)
+
 (define-data-var next-voucher-id uint u1)
 (define-data-var total-vouchers-created uint u0)
 (define-data-var total-vouchers-redeemed uint u0)
@@ -186,4 +194,103 @@
                          (get verified (unwrap-panic attendance))))
         false
     )
+)
+
+
+(define-map voucher-pools
+    { pool-id: uint }
+    {
+        student: principal,
+        school: principal,
+        goal-amount: uint,
+        current-amount: uint,
+        deadline-block: uint,
+        activated: bool,
+        voucher-id: (optional uint),
+        creator: principal
+    }
+)
+
+(define-map pool-contributions
+    { pool-id: uint, contributor: principal }
+    { amount: uint }
+)
+
+(define-public (create-voucher-pool (student principal) (school principal) (goal-amount uint) (deadline-blocks uint))
+    (let ((pool-id (var-get next-pool-id))
+          (deadline-block (+ stacks-block-height deadline-blocks)))
+        (asserts! (is-some (map-get? schools { school: school })) ERR_INVALID_SCHOOL)
+        (map-set voucher-pools { pool-id: pool-id }
+            {
+                student: student,
+                school: school,
+                goal-amount: goal-amount,
+                current-amount: u0,
+                deadline-block: deadline-block,
+                activated: false,
+                voucher-id: none,
+                creator: tx-sender
+            }
+        )
+        (var-set next-pool-id (+ pool-id u1))
+        (ok pool-id)
+    )
+)
+
+(define-public (contribute-to-pool (pool-id uint) (contribution-amount uint))
+    (let ((pool (unwrap! (map-get? voucher-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+          (contributor tx-sender))
+        (asserts! (< stacks-block-height (get deadline-block pool)) ERR_POOL_DEADLINE_PASSED)
+        (asserts! (not (get activated pool)) ERR_POOL_ALREADY_ACTIVATED)
+        (asserts! (>= (stx-get-balance contributor) contribution-amount) ERR_INSUFFICIENT_FUNDS)
+        (try! (stx-transfer? contribution-amount contributor (as-contract tx-sender)))
+        (let ((new-total (+ (get current-amount pool) contribution-amount))
+              (existing-contribution (default-to { amount: u0 } 
+                  (map-get? pool-contributions { pool-id: pool-id, contributor: contributor }))))
+            (map-set pool-contributions { pool-id: pool-id, contributor: contributor }
+                { amount: (+ (get amount existing-contribution) contribution-amount) }
+            )
+            (map-set voucher-pools { pool-id: pool-id }
+                (merge pool { current-amount: new-total })
+            )
+            (ok new-total)
+        )
+    )
+)
+
+(define-public (activate-pool (pool-id uint) (duration-blocks uint))
+    (let ((pool (unwrap! (map-get? voucher-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND)))
+        (asserts! (>= (get current-amount pool) (get goal-amount pool)) ERR_POOL_NOT_FILLED)
+        (asserts! (not (get activated pool)) ERR_POOL_ALREADY_ACTIVATED)
+        (asserts! (< stacks-block-height (get deadline-block pool)) ERR_POOL_DEADLINE_PASSED)
+        (let ((voucher-id (var-get next-voucher-id))
+              (expiry-block (+ stacks-block-height duration-blocks)))
+            (map-set vouchers { voucher-id: voucher-id }
+                {
+                    sponsor: (get creator pool),
+                    student: (get student pool),
+                    school: (get school pool),
+                    amount: (get goal-amount pool),
+                    expiry-block: expiry-block,
+                    redeemed: false,
+                    attendance-verified: false,
+                    created-at: stacks-block-height
+                }
+            )
+            (var-set next-voucher-id (+ voucher-id u1))
+            (var-set total-vouchers-created (+ (var-get total-vouchers-created) u1))
+            (map-set voucher-pools { pool-id: pool-id }
+                (merge pool { activated: true, voucher-id: (some voucher-id) })
+            )
+            (ok voucher-id)
+        )
+    )
+)
+
+(define-read-only (get-pool-info (pool-id uint))
+    (map-get? voucher-pools { pool-id: pool-id })
+)
+
+(define-read-only (get-pool-contribution (pool-id uint) (contributor principal))
+    (map-get? pool-contributions { pool-id: pool-id, contributor: contributor })
 )
