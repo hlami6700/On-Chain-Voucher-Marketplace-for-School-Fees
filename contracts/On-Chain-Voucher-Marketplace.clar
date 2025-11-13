@@ -13,6 +13,11 @@
 (define-constant ERR_POOL_DEADLINE_PASSED (err u110))
 (define-constant ERR_NO_CONTRIBUTION_FOUND (err u111))
 
+(define-constant ERR_VOUCHER_NOT_EXPIRED (err u112))
+(define-constant ERR_ALREADY_REFUNDED (err u113))
+
+(define-data-var scholarship-fund-balance uint u0)
+
 (define-data-var next-pool-id uint u1)
 
 (define-data-var next-voucher-id uint u1)
@@ -293,4 +298,68 @@
 
 (define-read-only (get-pool-contribution (pool-id uint) (contributor principal))
     (map-get? pool-contributions { pool-id: pool-id, contributor: contributor })
+)
+
+(define-map voucher-refunds
+    { voucher-id: uint }
+    { refunded: bool, refund-block: uint, beneficiary: principal }
+)
+
+(define-public (claim-expired-voucher (voucher-id uint))
+    (let ((voucher (unwrap! (map-get? vouchers { voucher-id: voucher-id }) ERR_VOUCHER_NOT_FOUND))
+          (claimer tx-sender))
+        (asserts! (is-eq claimer (get sponsor voucher)) ERR_NOT_AUTHORIZED)
+        (asserts! (>= stacks-block-height (get expiry-block voucher)) ERR_VOUCHER_NOT_EXPIRED)
+        (asserts! (not (get redeemed voucher)) ERR_VOUCHER_ALREADY_REDEEMED)
+        (asserts! (is-none (map-get? voucher-refunds { voucher-id: voucher-id })) ERR_ALREADY_REFUNDED)
+        (try! (as-contract (stx-transfer? (get amount voucher) tx-sender claimer)))
+        (map-set voucher-refunds { voucher-id: voucher-id }
+            { refunded: true, refund-block: stacks-block-height, beneficiary: claimer }
+        )
+        (ok (get amount voucher))
+    )
+)
+
+(define-public (donate-expired-voucher (voucher-id uint))
+    (let ((voucher (unwrap! (map-get? vouchers { voucher-id: voucher-id }) ERR_VOUCHER_NOT_FOUND))
+          (donor tx-sender))
+        (asserts! (is-eq donor (get sponsor voucher)) ERR_NOT_AUTHORIZED)
+        (asserts! (>= stacks-block-height (get expiry-block voucher)) ERR_VOUCHER_NOT_EXPIRED)
+        (asserts! (not (get redeemed voucher)) ERR_VOUCHER_ALREADY_REDEEMED)
+        (asserts! (is-none (map-get? voucher-refunds { voucher-id: voucher-id })) ERR_ALREADY_REFUNDED)
+        (let ((donation-amount (get amount voucher)))
+            (var-set scholarship-fund-balance (+ (var-get scholarship-fund-balance) donation-amount))
+            (map-set voucher-refunds { voucher-id: voucher-id }
+                { refunded: true, refund-block: stacks-block-height, beneficiary: (as-contract tx-sender) }
+            )
+            (ok donation-amount)
+        )
+    )
+)
+
+(define-public (withdraw-scholarship-funds (recipient principal) (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (<= amount (var-get scholarship-fund-balance)) ERR_INSUFFICIENT_FUNDS)
+        (try! (as-contract (stx-transfer? amount tx-sender recipient)))
+        (var-set scholarship-fund-balance (- (var-get scholarship-fund-balance) amount))
+        (ok amount)
+    )
+)
+
+(define-read-only (get-scholarship-fund-balance)
+    (var-get scholarship-fund-balance)
+)
+
+(define-read-only (get-refund-status (voucher-id uint))
+    (map-get? voucher-refunds { voucher-id: voucher-id })
+)
+
+(define-read-only (can-claim-refund (voucher-id uint))
+    (match (map-get? vouchers { voucher-id: voucher-id })
+        voucher (and (>= stacks-block-height (get expiry-block voucher))
+                     (not (get redeemed voucher))
+                     (is-none (map-get? voucher-refunds { voucher-id: voucher-id })))
+        false
+    )
 )
